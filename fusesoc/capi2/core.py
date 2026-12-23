@@ -15,7 +15,7 @@ from typing import Any, Literal, Mapping, Sequence
 
 from fusesoc import signature, utils
 from fusesoc.capi2.core_handle import CoreHandle
-from fusesoc.provider.provider import get_provider
+from fusesoc.provider.provider import cache_key, get_provider
 from fusesoc.vlnv import Vlnv
 
 from .coreparser import Core2Parser
@@ -45,9 +45,13 @@ class CoreInterface:
         self.name = Vlnv(self.get_data({}).name)
 
         if provider := self.get_data({}).provider:
-            self.files_root = os.path.join(self.cache_root, self.name.sanitized_name)
+            config = provider.model_dump(exclude_unset=True, by_alias=True)
+            self.files_root = os.path.join(
+                self.cache_root,
+                f"{self.name.sanitized_name}-{cache_key(config, self.core_root)}",
+            )
             self.provider = get_provider(provider.name)(
-                provider.model_dump(exclude_unset=True, by_alias=True),
+                config,
                 self.core_root,
                 self.files_root,
             )

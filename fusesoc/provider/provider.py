@@ -2,10 +2,13 @@
 # Licensed under the 2-Clause BSD License, see LICENSE for details.
 # SPDX-License-Identifier: BSD-2-Clause
 
+import hashlib
+import json
 import logging
 import os
 import shutil
 import stat
+import tempfile
 from abc import ABC, abstractmethod
 from importlib import import_module
 
@@ -17,6 +20,18 @@ logger = logging.getLogger(__name__)
 
 def get_provider(name):
     return getattr(import_module(f"fusesoc.provider.{name}"), name.capitalize())
+
+
+def cache_key(config, core_root):
+    """Hash everything that decides what a fetch puts in the cache."""
+    source = {k: v for k, v in config.items() if k != "cachable"}
+    h = hashlib.sha256(json.dumps(source, sort_keys=True).encode())
+    for patch in config.get("patches", []):
+        patch_file = os.path.join(core_root, patch)
+        if os.path.isfile(patch_file):
+            with open(patch_file, "rb") as f:
+                h.update(hashlib.sha256(f.read()).digest())
+    return h.hexdigest()
 
 
 class Provider(ABC):
@@ -50,23 +65,28 @@ class Provider(ABC):
 
     def fetch(self):
         status = self.status()
-        if status == "empty":
-            self._checkout(self.files_root)
-            _fetched = True
-        elif status == "outofdate":
+        if status == "downloaded":
+            return
+        if status == "outofdate":
             self.clean_cache()
-            self._checkout(self.files_root)
-            _fetched = True
-        elif status == "downloaded":
-            _fetched = False
-        else:
-            raise RuntimeError(
-                "Provider status is: '" + status + "'. This shouldn't happen"
-            )
-        if _fetched:
-            self._patch()
+        cache_root = os.path.dirname(self.files_root)
+        os.makedirs(cache_root, exist_ok=True)
+        # An existing files_root counts as downloaded, so it must only appear
+        # once it is complete, also to builds running in parallel
+        with tempfile.TemporaryDirectory(prefix=".fetch-", dir=cache_root) as tmp:
+            local_dir = os.path.join(tmp, "files")
+            self._checkout(local_dir)
+            self._patch(local_dir)
+            # The local provider does not check anything out
+            if os.path.isdir(local_dir):
+                try:
+                    os.rename(local_dir, self.files_root)
+                except OSError:
+                    # Use the copy of a parallel build that got there first
+                    if not os.path.isdir(self.files_root):
+                        raise
 
-    def _patch(self):
+    def _patch(self, local_dir):
         for f in self.patches:
             patch_file = os.path.abspath(os.path.join(self.core_root, f))
             if os.path.isfile(patch_file):
@@ -75,10 +95,10 @@ class Provider(ABC):
                     + patch_file
                     + "\n"
                     + "                   to: "
-                    + os.path.join(self.files_root)
+                    + local_dir
                 )
                 try:
-                    Launcher("git", ["apply", patch_file], self.files_root).run()
+                    Launcher("git", ["apply", patch_file], local_dir).run()
                 except OSError:
                     raise RuntimeError("Failed to call 'git' for patching core")
 

@@ -4,6 +4,7 @@
 
 import os
 import shutil
+import subprocess
 import tempfile
 
 import pytest
@@ -242,3 +243,102 @@ def test_url_provider_sha256_must_be_hex(tmp_path):
     # The schema rejects the provider section; the message does not name sha256.
     with pytest.raises(SyntaxError, match="provider cannot be validated"):
         _url_core(tmp_path, "abc")
+
+
+def _git(repo, *args):
+    identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+    subprocess.run(["git", "-C", str(repo), *identity, *args], check=True)
+
+
+@pytest.fixture
+def git_core(tmp_path):
+    """Return a function creating a `git` core for a repo with tags v1 and v2.
+
+    `file.v` holds the name of the tag. The cores share one cache.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    for tag in ("v1", "v2"):
+        (repo / "file.v").write_text(tag + "\n")
+        _git(repo, "add", "file.v")
+        _git(repo, "commit", "-q", "-m", tag)
+        _git(repo, "tag", tag)
+
+    def make(version, extra=""):
+        core_file = tmp_path / "git_core.core"
+        core_file.write_text(
+            "CAPI=2:\nname: ::git_core:0\n"
+            f"provider: {{name: git, repo: 'file://{repo}', version: {version}{extra}}}\n"
+        )
+        return Core(Core2Parser(), str(core_file), str(tmp_path / "cache"))
+
+    return make
+
+
+def _fetched(core):
+    core.setup()
+    with open(os.path.join(core.files_root, "file.v")) as f:
+        return f.read().strip()
+
+
+def test_provider_version_change_is_fetched(git_core):
+    v1 = git_core("v1")
+    assert _fetched(v1) == "v1"
+    assert _fetched(git_core("v2")) == "v2"
+    # Both versions stay in the cache
+    assert v1.cache_status() == "downloaded"
+    assert _fetched(git_core("v1")) == "v1"
+    # cachable does not change what is fetched
+    assert git_core("v1", ", cachable: true").files_root == v1.files_root
+
+
+def test_provider_patch_change_is_fetched(git_core, tmp_path):
+    patch = "--- a/file.v\n+++ b/file.v\n@@ -1 +1 @@\n-v1\n+{}\n"
+    for content in ("first", "second"):
+        (tmp_path / "p.patch").write_text(patch.format(content))
+        assert _fetched(git_core("v1", ", patches: [p.patch]")) == content
+
+
+@pytest.mark.parametrize(
+    "version, extra", [("missing", ""), ("v1", ", patches: [bad.patch]")]
+)
+def test_provider_failed_fetch_is_not_cached(git_core, tmp_path, version, extra):
+    (tmp_path / "bad.patch").write_text("not a patch\n")
+    core = git_core(version, extra)
+    with pytest.raises(RuntimeError):
+        core.setup()
+    assert core.cache_status() == "empty"
+    # Nothing is left behind
+    assert os.listdir(tmp_path / "cache") == []
+
+
+def test_provider_parallel_fetch(git_core, monkeypatch):
+    first, second = git_core("v1"), git_core("v1")
+    checkout = second.provider._checkout
+
+    # The first build completes its fetch while the second one is fetching
+    def late_checkout(local_dir):
+        assert _fetched(first) == "v1"
+        checkout(local_dir)
+
+    monkeypatch.setattr(second.provider, "_checkout", late_checkout)
+    assert _fetched(second) == "v1"
+    assert _fetched(first) == "v1"
+
+
+def test_local_provider(tmp_path):
+    core_file = tmp_path / "local.core"
+    core_file.write_text("CAPI=2:\nname: ::local:0\nprovider: {name: local}\n")
+    core = Core(Core2Parser(), str(core_file), str(tmp_path / "cache"))
+    core.setup()
+    assert core.cache_status() == "empty"
+
+
+def test_uncachable_provider_is_refetched(git_core):
+    core = git_core("v1", ", cachable: false")
+    assert _fetched(core) == "v1"
+    stale = os.path.join(core.files_root, "stale")
+    open(stale, "w").close()
+    assert _fetched(core) == "v1"
+    assert not os.path.exists(stale)
